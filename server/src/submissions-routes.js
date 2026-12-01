@@ -1,9 +1,61 @@
 import { Router } from 'express'
 import { z } from 'zod'
+import Busboy from 'busboy'
+import { randomUUID } from 'node:crypto'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { pool } from './db.js'
 import { authenticate, requireRoles } from './middleware/auth.js'
 import { assertStatusTransition, reviewAction } from './submission-workflow.js'
 import { createPublishedAlert } from './alert-service.js'
+import { distanceBetweenMeters, submissionSchema, toHealthStatus } from './submission-contract.js'
+
+const MAX_PHOTO_BYTES = 10 * 1024 * 1024
+const allowedPhotoTypes = new Set(['image/jpeg', 'image/png', 'image/webp'])
+const submissionIdSchema = z.string().uuid()
+
+function routeError(status, code, message) {
+  const error = new Error(message)
+  error.status = status
+  error.code = code
+  return error
+}
+
+function parseMultipart(req) {
+  return new Promise((resolve, reject) => {
+    const fields = {}
+    const files = []
+    let settled = false
+    const finish = (error, value) => {
+      if (settled) return
+      settled = true
+      error ? reject(error) : resolve(value)
+    }
+    let parser
+    try {
+      parser = Busboy({ headers: req.headers, limits: { fields: 32, files: 5, fileSize: MAX_PHOTO_BYTES, parts: 40 } })
+    } catch (error) { return finish(routeError(400, 'invalid_multipart', error.message)) }
+    parser.on('field', (name, value) => { fields[name] = value })
+    parser.on('file', (name, stream, info) => {
+      if (name !== 'photos') { stream.resume(); return }
+      const chunks = []
+      let size = 0
+      let invalid = !allowedPhotoTypes.has(info.mimeType)
+      stream.on('data', chunk => { size += chunk.length; chunks.push(chunk) })
+      stream.on('limit', () => { invalid = true })
+      stream.on('end', () => {
+        if (invalid || size > MAX_PHOTO_BYTES) return finish(routeError(400, 'invalid_evidence', 'Photos must be JPEG, PNG, or WebP files no larger than 10 MB.'))
+        if (files.length >= 5) return finish(routeError(400, 'too_many_photos', 'At most 5 evidence photos are allowed.'))
+        files.push({ buffer: Buffer.concat(chunks), mimeType: info.mimeType, originalName: info.filename })
+      })
+    })
+    parser.on('filesLimit', () => finish(routeError(400, 'too_many_photos', 'At most 5 evidence photos are allowed.')))
+    parser.on('error', error => finish(routeError(400, 'invalid_multipart', error.message)))
+    parser.on('finish', () => finish(null, { fields, files }))
+    req.pipe(parser)
+  })
+}
 
 const reviewSchema = z.object({
   status: z.enum(['approved', 'declined', 'resubmit']),
@@ -27,6 +79,7 @@ export function createSubmissionsRouter({
   submissionPool = pool,
   authenticateMiddleware = authenticate,
   requireRolesMiddleware = requireRoles,
+  evidenceDirectory = process.env.EVIDENCE_STORAGE_DIR ?? join(process.cwd(), 'storage', 'evidence'),
 } = {}) {
   const router = Router()
   const roles = (...names) => requireRolesMiddleware(...names)
@@ -46,6 +99,98 @@ export function createSubmissionsRouter({
         [req.user.id],
       )
       res.json({ items, total: items.length })
+    } catch (error) { next(error) }
+  })
+
+  router.post('/', async (req, res, next) => {
+    try {
+      if (!String(req.get('content-type') ?? '').toLowerCase().startsWith('multipart/form-data')) {
+        throw routeError(415, 'multipart_required', 'Submissions must use multipart/form-data.')
+      }
+      parsedMultipart = await parseMultipart(req)
+      const fields = parsedMultipart.fields
+      const clientSubmissionId = submissionIdSchema.parse(fields.client_submission_id)
+      const photoCount = parsedMultipart.files.length
+      const input = submissionSchema.parse({
+        ...fields,
+        tree_id: fields.tree_id || '1',
+        photo_count: photoCount,
+      })
+      const connection = await submissionPool.getConnection()
+      const stagedFiles = []
+      try {
+        await connection.beginTransaction()
+        let treeId = Number(fields.tree_id)
+        let tree
+        if (fields.tree_code && !fields.tree_id) {
+          [[tree]] = await connection.query('SELECT tree_id, tree_code, latitude, longitude FROM ecotrace_plants WHERE tree_code = ? FOR UPDATE', [fields.tree_code])
+        } else {
+          [[tree]] = await connection.query('SELECT tree_id, tree_code, latitude, longitude FROM ecotrace_plants WHERE tree_id = ? FOR UPDATE', [treeId])
+        }
+        if (!tree) throw routeError(404, 'tree_not_found', 'The selected tree was not found.')
+        treeId = Number(tree.tree_id)
+        const serverDistance = tree.latitude == null || tree.longitude == null
+          ? null
+          : distanceBetweenMeters(Number(tree.latitude), Number(tree.longitude), input.latitude, input.longitude)
+        if (serverDistance == null || serverDistance > 10 || Math.abs(serverDistance - input.distance_from_tree_meters) > 10) {
+          throw routeError(400, 'location_mismatch', 'The submitted location is not within 10 meters of the selected tree.')
+        }
+        const [[event]] = await connection.query(
+          `SELECT e.event_id FROM ecotrace_events AS e
+           JOIN ecotrace_event_participation AS ep ON ep.event_id = e.event_id
+           WHERE e.event_id = ? AND e.event_status = 'active' AND ep.user_id = ? AND ep.participation_status = 'joined'
+           FOR UPDATE`,
+          [input.event_id, req.user.id],
+        )
+        if (!event) throw routeError(403, 'event_not_authorized', 'You must be joined to an active event to submit verification.')
+        const [[existing]] = await connection.query(
+          'SELECT submission_id, tree_id, event_id, submitted_by, submission_status, submitted_at FROM ecotrace_submissions WHERE client_submission_id = ? FOR UPDATE',
+          [clientSubmissionId],
+        )
+        if (existing) {
+          if (Number(existing.submitted_by ?? req.user.id) !== Number(req.user.id)) throw routeError(409, 'submission_id_conflict', 'That submission ID belongs to another account.')
+          await connection.commit()
+          return res.status(200).json({ submission_id: existing.submission_id, client_submission_id: clientSubmissionId, status: existing.submission_status, submitted_at: existing.submitted_at, idempotent: true })
+        }
+        const [[pending]] = await connection.query(
+          `SELECT submission_id FROM ecotrace_submissions
+           WHERE tree_id = ? AND event_id = ? AND submitted_by = ? AND submission_status = 'pending' FOR UPDATE`,
+          [treeId, input.event_id, req.user.id],
+        )
+        if (pending) throw routeError(409, 'pending_submission_exists', 'A pending verification already exists for this tree and event.')
+        const [insert] = await connection.query(
+          `INSERT INTO ecotrace_submissions
+           (client_submission_id, tree_id, event_id, submitted_by, submission_type, submission_status)
+           VALUES (?, ?, ?, ?, 'verification', 'pending')`,
+          [clientSubmissionId, treeId, input.event_id, req.user.id],
+        )
+        const submissionId = insert.insertId
+        await connection.query(
+          `INSERT INTO ecotrace_submission_verifications
+           (submission_id, health_status, tree_height_cm, trunk_diameter_cm, crown_dimension_cm, latitude, longitude, distance_from_tree_meters, gps_accuracy_meters, captured_at, notes)
+           VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [submissionId, toHealthStatus(input.plant_status), input.dbh_cm ?? null, input.crown_dimension_cm ?? null, input.latitude, input.longitude, serverDistance, input.gps_accuracy_meters, input.captured_at, input.notes],
+        )
+        await mkdir(join(evidenceDirectory, String(submissionId)), { recursive: true })
+        for (const file of parsedMultipart.files) {
+          const extension = file.mimeType === 'image/png' ? 'png' : file.mimeType === 'image/webp' ? 'webp' : 'jpg'
+          const storageKey = `${submissionId}/${randomUUID()}.${extension}`
+          const absolutePath = join(evidenceDirectory, storageKey)
+          stagedFiles.push(absolutePath)
+          await writeFile(absolutePath, file.buffer, { flag: 'wx' })
+          await connection.query(
+            `INSERT INTO ecotrace_submission_evidence (submission_id, evidence_type, storage_key, original_name, mime_type, size_bytes)
+             VALUES (?, 'photo', ?, ?, ?, ?)`,
+            [submissionId, storageKey, file.originalName?.slice(0, 255) ?? null, file.mimeType, file.buffer.length],
+          )
+        }
+        await connection.commit()
+        return res.status(201).json({ submission_id: submissionId, client_submission_id: clientSubmissionId, status: 'pending', tree_id: treeId, event_id: input.event_id })
+      } catch (error) {
+        await connection.rollback().catch(() => {})
+        await Promise.all(stagedFiles.map(file => rm(file, { force: true }).catch(() => {})))
+        throw error
+      } finally { connection.release() }
     } catch (error) { next(error) }
   })
 

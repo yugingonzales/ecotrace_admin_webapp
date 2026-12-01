@@ -109,11 +109,13 @@ app.use((error, _req, res, _next) => {
   if (serverFault) console.error("[ecotrace-api] unhandled error:", error)
 
   res.status(status).json({
-    error: serverFault ? "internal_error" : "invalid_request",
+    error: serverFault ? "internal_error" : (error.code ?? "invalid_request"),
 
     message: serverFault
       ? "Unexpected server error."
-      : "The request body could not be read.",
+      : (error.message ?? "The request body could not be read."),
+
+    ...(error.details ? { details: error.details } : {}),
   })
 })
 

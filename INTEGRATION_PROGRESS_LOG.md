@@ -3,14 +3,44 @@
 **Scope:** `ecotrace_admin` (React) · Flutter mobile app · MariaDB `ecotrace_db`
 **Audit date:** 2026-09-26
 **Pass:** Option A — findings documentation, coordinate bug fix, inert typed API scaffold
-**Latest pass:** TypeScript → JavaScript (JSDoc) migration, TypeScript removed
-entirely (see §11). Before that: clickable notifications + live "Needs
-attention" block (§10)
-**Status:** A **read-only** Node/MariaDB REST API exists (`server/`, Express 5, on
-:3000) and `MapView` reads from it via `GET /api/plants`. It is read-only **by
-design** — there is no write path, so approvals, declines and event edits are
-persisted in a browser-local store (`src/lib/store.jsx`) and are **not** yet
-written to MariaDB.
+**Latest pass:** Flutter live GPS tree finding and manual camera evidence workflow
+completed on 2026-11-15; earlier passes include the TypeScript → JavaScript (JSDoc)
+migration and clickable notifications. See the current-state entry below.
+**Status:** A Node/MariaDB REST API exists (`server/`, Express 5, on :3000) and
+`MapView` reads from it via `GET /api/plants`. Mobile verification has client-side
+GPS and evidence capture, but the authenticated submission/evidence write path is
+not yet connected to this API.
+
+---
+
+## Current cross-system progress — 2026-11-15
+
+### Flutter verification client completed
+
+- Production verification now opens a live GPS tree-finding screen before the wizard.
+- The finder provides target/officer markers, guide line, accuracy circle, distance, GPS accuracy, recenter, and tracking controls.
+- Client-side verification gates require distance **≤10 m** and GPS accuracy **≤10 m**; permission, service, poor-accuracy, stream cleanup, and navigation handling are included.
+- Manual evidence capture uses `image_picker` camera capture with preview, retake/reselect, remove, draft retention, and 3–5 photo validation.
+- No image recognition or camera-based approval logic has been introduced.
+
+### Still open before end-to-end submission
+
+- Authenticated multipart `POST /api/submissions` from Flutter.
+- Protected evidence storage and admin evidence previews.
+- Server-side active-event, authorization, proximity, GPS accuracy, photo count, duplicate, MIME/size, and transaction validation.
+- Capture timestamp and active GPS metadata attached to evidence.
+- End-to-end admin review using real mobile-created submissions.
+
+### Backend submission contract slice — 2026-11-15
+
+- Added `server/src/submission-contract.js` with the shared mobile payload schema, plant-status mapping, Haversine distance helper, and hard 10 m distance / 10 m GPS-accuracy gate.
+- Added migration `server/migrations/019_submission_gps_telemetry.sql` for submitted distance, GPS accuracy, and capture timestamp fields.
+- Added focused contract tests covering valid payloads, photo limits, missing-tree rules, distance calculation, and gate rejection.
+- The authenticated POST route, event authorization, duplicate protection, multipart parser, evidence storage, and transaction write are still open.
+
+### Validation
+
+Flutter `analyze`, focused verification tests, formatting, and `git diff --check` passed. Admin server tests pass **13/13**, including the new submission-contract tests. The admin portal's existing test/build status remains documented in `SYSTEM_STATUS.md`; this mobile work does not yet connect Flutter submissions to the API.
 
 ---
 

@@ -229,7 +229,7 @@ All 7 modules are fully implemented:
 1. **Overview** - Dashboard with at-a-glance stats and attention cards
 2. **Events** - Full CRUD with lifecycle automation and notifications
 3. **Submissions** - Review field verifications with approve/decline workflow
-4. **Map** - Interactive campus map with tree markers and event boundaries
+4. **Map** - Interactive campus map with consistent cross-platform tree markers and event boundaries
 5. **Analytics** - Charts and metrics for events, submissions, verifications
 6. **Audit** - Complete activity log with search and filtering
 7. **Alerts** ⭐ NEW - Push notification management with 7 notification codes
@@ -260,10 +260,27 @@ fixed, and the reasoning behind non-obvious decisions. It is worth reading
 before changing anything in `src/lib/`, because several current behaviours
 exist specifically to work around problems it documents.
 
-Most recently it covers the TypeScript → JavaScript migration (§11) and the
-API integration (§7–§9). It is a historical record, not a setup guide — this
-README is the entry point for running the project.
+Most recently it covers the TypeScript → JavaScript migration (§11), API
+integration (§7–§9), and the 2026-11-15 Flutter GPS/evidence progress entry. It
+is a historical record, not a setup guide — this README is the entry point for
+running the project.
 
 ---
 
-**Last Updated:** 2026-11-01
+**Last Updated:** 2026-11-15
+
+
+
+## Event scheduling and lifecycle
+
+When creating or editing an event, provide both a start time and an end time in addition to the start and end dates. The portal sends these values as ISO-8601 `start_at` and `end_at` timestamps. The API validates that the end timestamp is not before the start timestamp.
+
+The backend lifecycle worker runs every 60 seconds and uses the timestamps to:
+
+- publish `event_live` when the event starts;
+- publish `event_closing` once when an active event has started and will end within two days; and
+- complete the event and publish `event_conclusion` when the end timestamp is reached.
+
+The closing-alert guard is persisted in `ecotrace_events.closing_at`. Apply `server/migrations/018_event_closing_lifecycle.sql` with the other migrations before using closing alerts. Events created before timestamp support continue to use date-only fallback behavior in the Flutter app.
+
+In the Flutter event list, **UPCOMING** uses sky blue and **CLOSING SOON** uses red. **ONGOING** remains green.

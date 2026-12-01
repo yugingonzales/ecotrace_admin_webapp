@@ -1,7 +1,7 @@
 # EcoTrace Admin Portal - System Status
 
-**Last Updated:** 2026-11-02  
-**Status:** Feature-complete with documented integration gaps  
+**Last Updated:** 2026-11-15
+**Status:** Feature-complete with documented mobile verification integration gaps
 **Test Suite:** 122/122 passing ✅  
 **Build:** Clean ✅
 
@@ -151,13 +151,32 @@ Interactive campus map with tree markers and event boundaries.
 
 **Features:**
 - Real-time tree location display
-- Tree status color coding (healthy/stressed/damaged/deceased)
+- Shared four-state tree status color coding
 - Marker clustering for dense areas
 - Event boundary overlays
 - Filter by verification status
 - Click markers for tree details
 - GPS coordinate display
 - Integration with plant API
+
+#### Cross-platform tree marker contract
+
+The admin portal and Flutter mobile map use the same marker meaning and palette. The
+canonical implementation is `src/lib/trees.js`; Flutter mirrors it in
+`lib/features/home/presentation/models/map_tree.dart` and
+`lib/features/home/presentation/widgets/map/tree_marker.dart`.
+
+| Status | Marker color | Meaning |
+|---|---|---|
+| `verified` | `#0D6E4F` | Verified and healthy |
+| `pending` | `#FFD600` | Pending verification |
+| `incident` | `#C74545` | Incident or declined verification; display a white `!` badge |
+| `unverified` | `#8EB3A0` | Unverified or missing |
+
+Markers use the same tree glyph, white outline, status-colored pin body, shadow,
+and contrasting glyph treatment. Selected/event-active markers are emphasized by
+size/selection styling, but their status color remains unchanged. Any new map
+client must preserve these status keys, colors, and the incident badge behavior.
 
 **API Endpoints:**
 - `GET /api/plants` - List all plants/trees with pagination
@@ -411,3 +430,37 @@ CORS_ORIGIN=true         # or specific origin for production
 ---
 
 **Status Summary:** All 7 admin modules operational. Test suite green. API integration verified with Flutter app. Alert management system production-ready with mobile notification routing documented.
+
+The Flutter verification client now has live GPS tree finding, manual 3–5 photo evidence capture, and authenticated multipart `POST /api/submissions`. The client sends the stable draft UUID for idempotent retries, includes event/tree identifiers and GPS telemetry, preserves drafts after failure, and removes them only after a successful `200`/`201` response. The API route validates multipart fields, authorization, active-event membership, proximity/accuracy, photo limits, duplicate submissions, and transactional evidence persistence. Live authenticated end-to-end submission testing and additional client/server retry coverage remain follow-up validation work.
+
+
+
+## Event date-time and lifecycle contract
+
+Events use both date-only fields and precise timestamp fields:
+
+- `start_date` / `end_date` retain the calendar-date contract and support legacy events.
+- `start_at` / `end_at` are ISO-8601 timestamps used for scheduling, validation, mobile display, and lifecycle processing.
+- The API rejects an event when `end_at` is earlier than `start_at`.
+- Legacy events without timestamps continue to use date-only fallback behavior in the Flutter app.
+
+The API lifecycle worker runs every 60 seconds while the server is running:
+
+| Condition | Event state/action | Alert code |
+|---|---|---|
+| `start_at` has arrived | Sets `live_at` and keeps the event active/live | `event_live` |
+| `end_at` has arrived | Marks the event completed and sets `concluded_at` | `event_conclusion` |
+| Event has started and ends within two days | Creates one closing alert for joined participants | `event_closing` |
+
+Migration `server/migrations/018_event_closing_lifecycle.sql` adds the nullable `closing_at` guard so periodic processing cannot create duplicate closing alerts. Apply all migrations before starting the API.
+
+## Mobile event status colors
+
+The Flutter event cards use the following status colors:
+
+- **UPCOMING** — sky blue (`#87CEEB`)
+- **ONGOING** — green
+- **CLOSING SOON** — red (`#E53935`)
+- Historical/completed events retain the muted historical styling.
+
+These colors are presentation-only; lifecycle state continues to be determined from the event timestamps.
